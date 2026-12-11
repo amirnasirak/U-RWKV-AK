@@ -1,0 +1,44 @@
+# U-RWKV Configuration: ISIC 2018 (Skin Lesion Segmentation)
+
+model:
+  name: v_enc_256_fffse_dec_fusion_rwkv_with2x4
+  in_channels: 3
+  num_classes: 1
+  dims: [16, 32, 128, 160, 256]
+  img_size: 256
+  init_mode: from_scratch
+  pretrained_path: null
+
+dataset:
+  name: isic2018                                   # [PAPER] ISIC 2018
+  root_dir: data/ISIC2018
+  manifest_path: null
+  val_ratio: 0.30                                  # [PAPER] Section 3.1: 70/30 train/val split
+  img_size: 256
+
+augmentation:
+  hflip_prob: 0.5
+  vflip_prob: 0.5
+  rotate_prob: 0.5
+  rotate_degrees: 90.0
+  mean: [0.485, 0.456, 0.406]
+  std: [0.229, 0.224, 0.225]
+
+training:
+  epochs: 280                                      # [PAPER] Section 3.1: 280 epochs
+  batch_size: 16                                   # [CODE] scripts/train/refer_pre_ablation.sh: isic18_3=16
+  grad_accum_steps: 1
+  num_workers: 2
+  seed: 42
+  optimizer: sgd                                   # [CODE] train/main.py:213
+  lr: 0.01                                         # [ASSUMPTION]
+  momentum: 0.9                                    # [CODE] train/main.py:213
+  weight_decay: 0.0001                             # [CODE] train/main.py:213
+  scheduler: poly                                  # [CODE] train/main.py:289
+  min_lr: 0.000001
+  loss_type: bce_iou_dice
+  loss_weights: [0.33, 0.34, 0.33]
+  amp: true
+  checkpoint_dir: checkpoints/isic2018
+  save_interval: 20
+  eval_threshold: 0.5

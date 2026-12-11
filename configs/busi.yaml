@@ -1,0 +1,48 @@
+# U-RWKV Configuration: BUSI (Breast Ultrasound Images)
+# Labels: [PAPER] = paper-confirmed, [CODE] = repo-verified, [ASSUMPTION] = inferred
+
+model:
+  name: v_enc_256_fffse_dec_fusion_rwkv_with2x4   # [CODE] Canonical U-RWKV base model
+  in_channels: 3                                   # [PAPER] RGB input
+  num_classes: 1                                   # [PAPER] Binary segmentation
+  dims: [16, 32, 128, 160, 256]                    # [CODE] ~2.97M active / 3.004M total params
+  img_size: 256                                    # [PAPER] 256x256 input resolution
+  init_mode: from_scratch                          # [ASSUMPTION] Mode B (public VRWKV lacks dim=256)
+  pretrained_path: null
+
+dataset:
+  name: busi                                       # [PAPER] BUSI dataset
+  root_dir: data/BUSI
+  manifest_path: null                              # Optional pre-generated 70/30 JSON manifest
+  include_normal: false                            # Exclude normal scans (no lesion) by default
+  patient_metadata_csv: null                       # Optional filename->patient_id CSV
+  val_ratio: 0.30                                  # [PAPER] Section 3.1: 70/30 train/val split
+  img_size: 256
+
+augmentation:
+  # [ASSUMPTION] Aligned with CMUNeXt practices referenced in [PAPER] Section 3.1
+  hflip_prob: 0.5
+  vflip_prob: 0.5
+  rotate_prob: 0.5
+  rotate_degrees: 90.0
+  mean: [0.485, 0.456, 0.406]
+  std: [0.229, 0.224, 0.225]
+
+training:
+  epochs: 280                                      # [PAPER] Section 3.1: 280 epochs
+  batch_size: 4                                    # [CODE] scripts/train/refer_pre_ablation.sh: busi_3=4
+  grad_accum_steps: 1
+  num_workers: 2                                   # Colab/Kaggle safe default
+  seed: 42
+  optimizer: sgd                                   # [CODE] train/main.py:213 uses SGD
+  lr: 0.01                                         # [ASSUMPTION] Standard base_lr for SGD+PolyLR
+  momentum: 0.9                                    # [CODE] train/main.py:213
+  weight_decay: 0.0001                             # [CODE] train/main.py:213
+  scheduler: poly                                  # [CODE] train/main.py:289: (1 - iter/max_iter)^0.9
+  min_lr: 0.000001                                 # Used if scheduler=cosine
+  loss_type: bce_iou_dice                          # [CODE] utils/losses.py: BCEIOUDiceLoss
+  loss_weights: [0.33, 0.34, 0.33]                 # [CODE] utils/losses.py:125
+  amp: true                                        # Mixed precision when CUDA is available
+  checkpoint_dir: checkpoints/busi
+  save_interval: 20
+  eval_threshold: 0.5

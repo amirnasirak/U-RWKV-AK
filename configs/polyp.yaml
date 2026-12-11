@@ -1,0 +1,17 @@
+# Example Dataset Configuration: Polyp Segmentation (Kvasir-SEG / CVC-ClinicDB)
+# [PAPER] Section 3.1: 70/30 train/val split, 256x256 resolution
+dataset:
+  name: kvasir  # Use 'kvasir' or 'clinicdb'
+  root_dir: data/Kvasir-SEG
+  val_ratio: 0.30
+  seed: 42
+  img_size: 256
+
+augmentation:
+  # [ASSUMPTION] Aligned with CMUNeXt practices referenced in paper
+  hflip_prob: 0.5
+  vflip_prob: 0.5
+  rotate_prob: 0.5
+  rotate_degrees: 90.0
+  mean: [0.485, 0.456, 0.406]
+  std: [0.229, 0.224, 0.225]

@@ -10,24 +10,121 @@ from timm.models.layers import DropPath
 # from mmcv.runner.base_module import BaseModule, ModuleList
 # from mmcls.models.utils import resize_pos_embed
 from einops import rearrange
-from .scan_scan_inv import vertical_forward_scan, vertical_forward_scan_inv, vertical_backward_scan,vertical_backward_scan_inv
-from .scan_scan_inv import horizontal_forward_scan, horizontal_forward_scan_inv, horizontal_backward_scan,horizontal_backward_scan_inv
+try:
+    from .scan_scan_inv import vertical_forward_scan, vertical_forward_scan_inv, vertical_backward_scan, vertical_backward_scan_inv
+    from .scan_scan_inv import horizontal_forward_scan, horizontal_forward_scan_inv, horizontal_backward_scan, horizontal_backward_scan_inv
+except ImportError:
+    from models.components.scan_scan_inv import vertical_forward_scan, vertical_forward_scan_inv, vertical_backward_scan, vertical_backward_scan_inv
+    from models.components.scan_scan_inv import horizontal_forward_scan, horizontal_forward_scan_inv, horizontal_backward_scan, horizontal_backward_scan_inv
+from pathlib import Path
 
 
 T_MAX = 4096 #128*128 2048 均不可以 # increase this if your ctx_len is long [NOTE: TAKES LOTS OF VRAM!]
 # it's possible to go beyond CUDA limitations if you slice the ctx and pass the hidden state in each slice
 
-from torch.utils.cpp_extension import load
+_WKV_CUDA_MODULE = None
+
+def get_wkv_cuda():
+    """
+    Lazy-loader for the official WKV CUDA kernel extension.
+    Dynamically resolves CUDA and C++ source files relative to this model file,
+    preserving exact kernel flags and parameters (-DTmax=4096).
+    """
+    global _WKV_CUDA_MODULE
+    if _WKV_CUDA_MODULE is not None:
+        return _WKV_CUDA_MODULE
+
+    from torch.utils.cpp_extension import load
+
+    # Resolve sources relative to this file
+    this_dir = Path(__file__).resolve().parent
+    cuda_dir = this_dir.parent / 'components' / 'transformer_learning' / 'cuda'
+    cpp_src = cuda_dir / 'wkv_op.cpp'
+    cu_src = cuda_dir / 'wkv_cuda.cu'
+
+    if not cpp_src.exists() or not cu_src.exists():
+        root_dir = this_dir.parent.parent
+        cpp_src = root_dir / 'models' / 'components' / 'transformer_learning' / 'cuda' / 'wkv_op.cpp'
+        cu_src = root_dir / 'models' / 'components' / 'transformer_learning' / 'cuda' / 'wkv_cuda.cu'
+
+    if not cpp_src.exists() or not cu_src.exists():
+        raise FileNotFoundError(
+            f"WKV CUDA sources not found.\nExpected at: {cuda_dir}\n"
+            f"cpp_src exists: {cpp_src.exists()} ({cpp_src})\n"
+            f"cu_src exists: {cu_src.exists()} ({cu_src})"
+        )
+
+    extra_cuda_cflags = [
+        '-res-usage',
+        '--maxrregcount', '60',
+        '--use_fast_math',
+        '-O3',
+        '-Xptxas -O3',
+        f'-DTmax={T_MAX}'
+    ]
+
+    try:
+        _WKV_CUDA_MODULE = load(
+            name="wkv",
+            sources=[str(cpp_src), str(cu_src)],
+            verbose=True,
+            extra_cuda_cflags=extra_cuda_cflags
+        )
+        return _WKV_CUDA_MODULE
+    except Exception as e:
+        raise RuntimeError(
+            f"Failed to compile or load WKV CUDA extension from {cuda_dir}.\n"
+            f"Ensure NVIDIA GPU, CUDA toolkit (nvcc), and a compatible C++ compiler are available.\n"
+            f"Original error: {e}"
+        ) from e
 
 
-wkv_cuda = load(name="wkv", sources=[os.path.join(os.getcwd(),'Tan9','src','network', 'conv_based','transformer_learning', 'cuda', 'wkv_op.cpp'), os.path.join(os.getcwd(),'Tan9','src','network', 'conv_based', 'transformer_learning', 'cuda', 'wkv_cuda.cu')],
-                verbose=True, extra_cuda_cflags=['-res-usage','--maxrregcount 60', '--use_fast_math', '-O3', '-Xptxas -O3', f'-DTmax={T_MAX}']) #'--maxrregcount 60', 
+def wkv_reference_forward(B, T, C, w, u, k, v):
+    """
+    Independent pure-PyTorch reference implementation of Bi-WKV forward pass (Equation 1).
+    Used for CPU testing, debugging, and numerical parity verification.
+    """
+    # w: (C,), u: (C,), k: (B, T, C), v: (B, T, C)
+    device = k.device
+    dtype = k.dtype
+    t_idx = torch.arange(T, device=device, dtype=torch.float32)
+    # distance matrix: dist[t, i] = -|t - i|
+    dist = -torch.abs(t_idx.unsqueeze(1) - t_idx.unsqueeze(0)) # (T, T)
+    
+    # Reshape for broadcasting:
+    # dist: (1, T, T, 1)
+    dist = dist.unsqueeze(0).unsqueeze(-1)
+    w_bc = w.view(1, 1, 1, C).float()
+    u_bc = u.view(1, 1, 1, C).float()
+    k_bc = k.unsqueeze(1).float() # (B, 1, T, C)
+    v_bc = v.unsqueeze(1).float() # (B, 1, T, C)
+    
+    # Exponent for i != t: dist * w + k_i (matches wkv_cuda.cu: k[i] - w * |t - i|)
+    exp_weights = dist * w_bc + k_bc # (B, T, T, C)
+    
+    # For i == t: replace with u + k_t
+    eye = torch.eye(T, device=device, dtype=torch.bool).unsqueeze(0).unsqueeze(-1) # (1, T, T, 1)
+    diag_val = u_bc + k.unsqueeze(2).float() # (B, T, 1, C)
+    exp_weights = torch.where(eye, diag_val, exp_weights)
+    
+    # Stable softmax-like computation using max subtraction
+    max_val = torch.max(exp_weights, dim=2, keepdim=True)[0]
+    weights = torch.exp(exp_weights - max_val)
+    
+    num = torch.sum(weights * v_bc, dim=2)
+    den = torch.sum(weights, dim=2) + 1e-6
+    y = num / den
+    return y.to(dtype)
 
-# wkv_cuda = load(name="wkv", sources=["/data/hongboye/projects/Restore-RWKV/model/cuda/wkv_op.cpp", "/data/hongboye/projects/Restore-RWKV/model/cuda/wkv_cuda.cu"],
-#                 verbose=True, extra_cuda_cflags=['-res-usage', '--maxrregcount 60', '--use_fast_math', '-O3', '-Xptxas -O3', f'-DTmax={T_MAX}'])
-
-def q_shift(input, shift_pixel=1, gamma=1/4, resolution=None):
-    assert gamma <= 1/4
+def q_shift(input, shift_pixel=1, gamma=1/4, resolution=None, scan_type=None):
+    """
+    2D spatial token shift (Vision-RWKV Q-Shift).
+    Shifts 4 channel quarters by `shift_pixel` along +W, -W, +H, -H respectively.
+    Consolidated from duplicate definitions (removed overridden in_vertical_scan hack).
+    """
+    assert gamma <= 1/4, f"gamma must be <= 1/4, got {gamma}"
+    if shift_pixel == 0:
+        return input
     B, N, C = input.shape
     if resolution is None:
         sqrt_N = int(N ** 0.5)
@@ -36,81 +133,26 @@ def q_shift(input, shift_pixel=1, gamma=1/4, resolution=None):
         else:
             raise ValueError("Cannot infer a valid resolution for the given input shape.")
 
-    input = input.transpose(1, 2).reshape(B, C, resolution[0], resolution[1])
-    input = input
-    B, C, H, W = input.shape
-    output = torch.zeros_like(input)
-    output[:, 0:int(C*gamma), :, shift_pixel:W] = input[:, 0:int(C*gamma), :, 0:W-shift_pixel]
-    output[:, int(C*gamma):int(C*gamma*2), :, 0:W-shift_pixel] = input[:, int(C*gamma):int(C*gamma*2), :, shift_pixel:W]
-    output[:, int(C*gamma*2):int(C*gamma*3), shift_pixel:H, :] = input[:, int(C*gamma*2):int(C*gamma*3), 0:H-shift_pixel, :]
-    output[:, int(C*gamma*3):int(C*gamma*4), 0:H-shift_pixel, :] = input[:, int(C*gamma*3):int(C*gamma*4), shift_pixel:H, :]
-    output[:, int(C*gamma*4):, ...] = input[:, int(C*gamma*4):, ...]
+    H, W = resolution
+    assert H * W == N, f"Resolution {resolution} does not match sequence length {N}"
+    input_2d = input.transpose(1, 2).reshape(B, C, H, W)
+    output = torch.zeros_like(input_2d)
+
+    c1 = int(C * gamma)
+    c2 = int(C * gamma * 2)
+    c3 = int(C * gamma * 3)
+    c4 = int(C * gamma * 4)
+
+    if shift_pixel < W:
+        output[:, 0:c1, :, shift_pixel:W] = input_2d[:, 0:c1, :, 0:W - shift_pixel]
+        output[:, c1:c2, :, 0:W - shift_pixel] = input_2d[:, c1:c2, :, shift_pixel:W]
+    if shift_pixel < H:
+        output[:, c2:c3, shift_pixel:H, :] = input_2d[:, c2:c3, 0:H - shift_pixel, :]
+        output[:, c3:c4, 0:H - shift_pixel, :] = input_2d[:, c3:c4, shift_pixel:H, :]
+    if c4 < C:
+        output[:, c4:, ...] = input_2d[:, c4:, ...]
+
     return output.flatten(2).transpose(1, 2)
-
-
-def in_vertical_scan(input_tensor):
-    """
-    对输入张量进行垂直向内扫描
-    """
-    B, C, H, W = input_tensor.shape
-    mid = H // 2
-    # 将 NCHW 张量转置为 NHWC 格式，以便对倒数第二维（垂直方向）进行操作
-    input_tensor = input_tensor.permute(0, 2, 3, 1)
-    top_half = input_tensor[:, :mid, :, :]
-    bottom_half = torch.flip(input_tensor[:, mid:, :, :], dims=[1])
-    # 拼接上下两部分
-    # print("top_half",top_half.flatten())
-    # print("bottom", bottom_half.flatten())    
-    combined = torch.cat([top_half, bottom_half], dim=1)
-    # 将张量转置为 (B * W, H, C) 形状
-    transposed = rearrange(combined, 'B H W C -> (B W) H C').contiguous()
-    return transposed.view(B, W * H, C) #.permute(0, 2, 1)
-
-def q_shift(input, shift_pixel=1, gamma=1 / 4, resolution=None, scan_type='horizontal_forward'):
-    """
-    对输入张量进行 q_shift 操作，并根据 scan_type 选择不同的扫描方式
-    """
-    assert gamma <= 1 / 4
-    if len(input.shape) == 3:
-        B, N, C = input.shape
-    N = input.shape[1]
-    if resolution is None:
-        sqrt_N = int(N ** 0.5)
-        if sqrt_N * sqrt_N == N:
-            resolution = (sqrt_N, sqrt_N)
-        else:
-            raise ValueError("Cannot infer a valid resolution for the given input shape.")
-    if len(input.shape) == 3:
-        input = input.transpose(1, 2).reshape(B, C, resolution[0], resolution[1])
-    # B, C, H, W = input.shape
-    # output = torch.zeros_like(input)
-
-    # if scan_type == 'horizontal_forward':
-    #     output = horizontal_forward_scan(input)
-    # elif scan_type == 'horizontal_backward':
-    #     output = horizontal_backward_scan(input)
-    # elif scan_type == 'vertical_forward':
-    #     output = vertical_forward_scan(input)
-    # elif scan_type == 'vertical_backward':
-    #     output = vertical_backward_scan(input)
-    # elif scan_type == 'in_horizontal':
-    #     output = in_horizontal_scan(input)
-    # elif scan_type == 'out_horizontal':
-    #     output = out_horizontal_scan(input)
-    # elif scan_type == 'in_vertical':
-    #     output = in_vertical_scan(input)
-    # elif scan_type == 'out_vertical':
-    #     output = out_vertical_scan(input)
-    # else:
-    #     raise ValueError(f"Invalid scan_type: {scan_type}")
-
-    # # output[:, 0:int(C * gamma), :, shift_pixel:W] = input[:, 0:int(C * gamma), :, 0:W - shift_pixel]
-    # # output[:, int(C * gamma):int(C * gamma * 2), :, 0:W - shift_pixel] = input[:, int(C * gamma):int(C * gamma * 2), :, shift_pixel:W]
-    # # output[:, int(C * gamma * 2):int(C * gamma * 3), shift_pixel:H, :] = input[:, int(C * gamma * 2):int(C * gamma * 3), 0:H - shift_pixel, :]
-    # # output[:, int(C * gamma * 3):int(C * gamma * 4), 0:H - shift_pixel, :] = input[:, int(C * gamma * 3):int(C * gamma * 4), shift_pixel:H, :]
-    # # output[:, int(C * gamma * 4):,...] = input[:, int(C * gamma * 4):,...]
-    output = in_vertical_scan(input)
-    return output #.flatten(2).transpose(1, 2)
 
 class WKV(torch.autograd.Function):
     @staticmethod
@@ -128,8 +170,14 @@ class WKV(torch.autograd.Function):
         u = u.float().contiguous()
         k = k.float().contiguous()
         v = v.float().contiguous()
-        y = torch.empty((B, T, C), device='cuda', memory_format=torch.contiguous_format)
-        wkv_cuda.forward(B, T, C, w, u, k, v, y)
+
+        if w.is_cuda:
+            wkv_cuda = get_wkv_cuda()
+            y = torch.empty((B, T, C), device=w.device, memory_format=torch.contiguous_format)
+            wkv_cuda.forward(B, T, C, w, u, k, v, y)
+        else:
+            y = wkv_reference_forward(B, T, C, w, u, k, v)
+
         if half_mode:
             y = y.half()
         elif bf_mode:
@@ -144,34 +192,50 @@ class WKV(torch.autograd.Function):
         assert T <= T_MAX
         assert B * C % min(C, 1024) == 0
         w, u, k, v = ctx.saved_tensors
-        gw = torch.zeros((B, C), device='cuda').contiguous()
-        gu = torch.zeros((B, C), device='cuda').contiguous()
-        gk = torch.zeros((B, T, C), device='cuda').contiguous()
-        gv = torch.zeros((B, T, C), device='cuda').contiguous()
         half_mode = (w.dtype == torch.half)
         bf_mode = (w.dtype == torch.bfloat16)
-        wkv_cuda.backward(B, T, C,
-                          w.float().contiguous(),
-                          u.float().contiguous(),
-                          k.float().contiguous(),
-                          v.float().contiguous(),
-                          gy.float().contiguous(),
-                          gw, gu, gk, gv)
-        if half_mode:
-            gw = torch.sum(gw.half(), dim=0)
-            gu = torch.sum(gu.half(), dim=0)
-            return (None, None, None, gw.half(), gu.half(), gk.half(), gv.half())
-        elif bf_mode:
-            gw = torch.sum(gw.bfloat16(), dim=0)
-            gu = torch.sum(gu.bfloat16(), dim=0)
-            return (None, None, None, gw.bfloat16(), gu.bfloat16(), gk.bfloat16(), gv.bfloat16())
+
+        if w.is_cuda:
+            wkv_cuda = get_wkv_cuda()
+            gw = torch.zeros((B, C), device=w.device).contiguous()
+            gu = torch.zeros((B, C), device=w.device).contiguous()
+            gk = torch.zeros((B, T, C), device=w.device).contiguous()
+            gv = torch.zeros((B, T, C), device=w.device).contiguous()
+            wkv_cuda.backward(B, T, C,
+                              w.float().contiguous(),
+                              u.float().contiguous(),
+                              k.float().contiguous(),
+                              v.float().contiguous(),
+                              gy.float().contiguous(),
+                              gw, gu, gk, gv)
+            if half_mode:
+                gw = torch.sum(gw.half(), dim=0)
+                gu = torch.sum(gu.half(), dim=0)
+                return (None, None, None, gw.half(), gu.half(), gk.half(), gv.half())
+            elif bf_mode:
+                gw = torch.sum(gw.bfloat16(), dim=0)
+                gu = torch.sum(gu.bfloat16(), dim=0)
+                return (None, None, None, gw.bfloat16(), gu.bfloat16(), gk.bfloat16(), gv.bfloat16())
+            else:
+                gw = torch.sum(gw, dim=0)
+                gu = torch.sum(gu, dim=0)
+                return (None, None, None, gw, gu, gk, gv)
         else:
-            gw = torch.sum(gw, dim=0)
-            gu = torch.sum(gu, dim=0)
-            return (None, None, None, gw, gu, gk, gv)
+            with torch.enable_grad():
+                w_f = w.float().detach().requires_grad_(True)
+                u_f = u.float().detach().requires_grad_(True)
+                k_f = k.float().detach().requires_grad_(True)
+                v_f = v.float().detach().requires_grad_(True)
+                y_ref = wkv_reference_forward(B, T, C, w_f, u_f, k_f, v_f)
+                grads = torch.autograd.grad(y_ref, (w_f, u_f, k_f, v_f), gy.float(), retain_graph=False)
+                gw, gu, gk, gv = grads
+            return (None, None, None, gw.to(w.dtype), gu.to(u.dtype), gk.to(k.dtype), gv.to(v.dtype))
 
 def RUN_CUDA(B, T, C, w, u, k, v):
-    return WKV.apply(B, T, C, w.cuda(), u.cuda(), k.cuda(), v.cuda())
+    if torch.cuda.is_available() and (w.is_cuda or torch.cuda.device_count() > 0):
+        return WKV.apply(B, T, C, w.cuda(), u.cuda(), k.cuda(), v.cuda())
+    else:
+        return WKV.apply(B, T, C, w, u, k, v)
 
 class SpatialInteractionMix(nn.Module):
     def __init__(self, n_embd, n_layer, layer_id, shift_mode='q_shift',
@@ -4272,9 +4336,9 @@ def v_enc_256_fffse_dec_fusion_with2x4(dims=[16, 32, 128, 160, 256]): #_withinpo
 
             return d1
 
-    return VEncSym()
+    return VEncSym(input_channel=input_channel, num_classes=num_classes, dims=dims)
 
-def v_enc_256_fffse_dec_fusion_rwkv_with2x4(dims=[16, 32, 128, 160, 256]): #_withinpool
+def v_enc_256_fffse_dec_fusion_rwkv_with2x4(dims=[16, 32, 128, 160, 256], input_channel=3, num_classes=1): #_withinpool
     class ConvBnoptinalAct(nn.Module):
         def __init__(self, in_channels, out_channels,kernel_size,padding, with_act=None):
             super(ConvBnoptinalAct, self).__init__()
@@ -4533,7 +4597,7 @@ def v_enc_256_fffse_dec_fusion_rwkv_with2x4(dims=[16, 32, 128, 160, 256]): #_wit
 
             return d1
 
-    return VEncSym()
+    return VEncSym(input_channel=input_channel, num_classes=num_classes, dims=dims)
 
 
 def v_enc_256_fffse_dec_sym_rwkv_with2x4(dims=[16, 32, 128, 160, 256]): #_withinpool
@@ -4874,7 +4938,7 @@ def v_enc_256_fffse_dec_sym_rwkv_with2x4(dims=[16, 32, 128, 160, 256]): #_within
 
             return d1
 
-    return VEncSym()
+    return VEncSym(input_channel=input_channel, num_classes=num_classes, dims=dims)
 
 def v_enc_256_fffse_dec_fusion_rwkv_with2x4_simpchinchout(dims=[16, 32, 128, 160, 256]): #_withinpool
     class ConvBnoptinalAct(nn.Module):
@@ -5136,7 +5200,7 @@ def v_enc_256_fffse_dec_fusion_rwkv_with2x4_simpchinchout(dims=[16, 32, 128, 160
 
             return d1
 
-    return VEncSym()
+    return VEncSym(input_channel=input_channel, num_classes=num_classes, dims=dims)
 
 def v_enc_256_fffse_dec_fusion_rwkv_with2x4_allx4(dims=[16, 32, 128, 160, 256]): #_withinpool
     class ConvBnoptinalAct(nn.Module):
@@ -5398,7 +5462,7 @@ def v_enc_256_fffse_dec_fusion_rwkv_with2x4_allx4(dims=[16, 32, 128, 160, 256]):
 
             return d1
 
-    return VEncSym()
+    return VEncSym(input_channel=input_channel, num_classes=num_classes, dims=dims)
 
 def v_enc_256_fffse_dec_fusion_rwkv_with2x4_single(dims=[16, 32, 128, 160, 256]): #_withinpool
     class ConvBnoptinalAct(nn.Module):
@@ -5659,7 +5723,7 @@ def v_enc_256_fffse_dec_fusion_rwkv_with2x4_single(dims=[16, 32, 128, 160, 256])
 
             return d1
 
-    return VEncSym()
+    return VEncSym(input_channel=input_channel, num_classes=num_classes, dims=dims)
 
 
 def v_enc_256_fffse_dec_fusion_rwkv_with2x4_wo(dims=[16, 32, 128, 160, 256]): #_withinpool
@@ -5921,7 +5985,7 @@ def v_enc_256_fffse_dec_fusion_rwkv_with2x4_wo(dims=[16, 32, 128, 160, 256]): #_
 
             return d1
 
-    return VEncSym()
+    return VEncSym(input_channel=input_channel, num_classes=num_classes, dims=dims)
 
 
 def v_enc_128_fffse_decx2_fusion_rwkv_with2x4(dims=[8, 16, 32, 64, 128]): #_withinpool
@@ -6234,7 +6298,7 @@ def v_enc_128_fffse_decx2_fusion_rwkv_with2x4(dims=[8, 16, 32, 64, 128]): #_with
 
             return d1
 
-    return VEncSym()
+    return VEncSym(input_channel=input_channel, num_classes=num_classes, dims=dims)
 
 def vscan_enc_256_fffse_dec_fusion_rwkv_with2x4(dims=[16, 32, 128, 160, 256],ab_scan='1_3'): #_withinpool
     class ConvBnoptinalAct(nn.Module):
@@ -6528,7 +6592,7 @@ def vscan_enc_256_fffse_dec_fusion_rwkv_with2x4(dims=[16, 32, 128, 160, 256],ab_
 
             return d1
 
-    return VEncSym()
+    return VEncSym(input_channel=input_channel, num_classes=num_classes, dims=dims)
 
 
 def vscan_enc_256_fffse_dec_fusion_rwkv2_h_v(dims=[16, 32, 128, 160, 256],ab_scan='1_3'): #_withinpool
@@ -6834,7 +6898,7 @@ def vscan_enc_256_fffse_dec_fusion_rwkv2_h_v(dims=[16, 32, 128, 160, 256],ab_sca
 
             return d1
 
-    return VEncSym()
+    return VEncSym(input_channel=input_channel, num_classes=num_classes, dims=dims)
 
 
 
